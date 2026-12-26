@@ -146,9 +146,62 @@ async function duckSearch(query: string): Promise<string> {
   } catch (_e) { return ""; }
 }
 
+/** Google News RSS — newest headlines first, with publish times. No API key needed. */
+async function googleNewsSearch(query: string): Promise<string> {
+  try {
+    const url = `https://news.google.com/rss/search?q=${encodeURIComponent(`${query} when:7d`)}&hl=en-US&gl=US&ceid=US:en`;
+    const r = await fetch(url, { headers: { "User-Agent": UA } });
+    if (!r.ok) return "";
+    const xml = await r.text();
+    const decode = (v: string) => v.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&").replace(/<[^>]*>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+    const pick = (block: string, tag: string) => decode(block.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`))?.[1] ?? "");
+    const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map((m) => {
+      const time = Date.parse(pick(m[1], "pubDate"));
+      return {
+        title: pick(m[1], "title").slice(0, 220),
+        publisher: pick(m[1], "source"),
+        published: Number.isFinite(time) ? new Date(time).toISOString().slice(0, 16) : null,
+        time: Number.isFinite(time) ? time : 0,
+      };
+    }).filter((item) => item.title)
+      .sort((a, b) => b.time - a.time)
+      .slice(0, 10)
+      .map(({ time: _time, ...item }) => item);
+    if (!items.length) return "";
+    return JSON.stringify({ source: "Google News", headlines: items });
+  } catch (_e) { return ""; }
+}
+
+const QUERY_STOPWORDS = new Set(("a an the and or but of to in on at for from with by about into over is are was were be been being do does did has have had " +
+  "i me my we our you your it its this that these those there here what when where why how who which any some can could would should will " +
+  "tell give show know think say said says please just also still not no yes so if then than as up out new news latest recent recently today " +
+  "now current currently happened happen happening going heard read saw see look looks check tell headline headlines article published minutes ago " +
+  "stock stocks share shares company ticker symbol market").split(" "));
+
+/** Turns a chat sentence, pasted article or link into a short keyword query. */
+function buildSearchQuery(message: string, contextSymbol: string): string {
+  const urls = message.match(/https?:\/\/\S+/g) ?? [];
+  const slug = urls.map((url) => {
+    try {
+      const last = new URL(url).pathname.split("/").filter(Boolean).pop() ?? "";
+      return last.replace(/\.html?$/i, "").replace(/-?\d{5,}$/, "").replace(/[-_]+/g, " ").trim();
+    } catch { return ""; }
+  }).find((value) => value.split(" ").length >= 3) ?? "";
+  let text = message.replace(/https?:\/\/\S+/g, " ").trim();
+  if (text.length > 300) text = (text.split(/\n+|(?<=[.!?])\s+/).find((part) => part.trim().length > 20) ?? text).slice(0, 180);
+  const words = (text.match(/[\p{L}\p{N}][\p{L}\p{N}&'.-]*/gu) ?? [])
+    .map((word) => word.replace(/[.'-]+$/, ""))
+    .filter((word) => word.length > 1 && !QUERY_STOPWORDS.has(word.toLowerCase()))
+    .slice(0, 10);
+  if (words.length >= 2) return words.join(" ");
+  if (slug) return slug;
+  return [contextSymbol, ...words, "news"].filter(Boolean).join(" ");
+}
+
 async function webSearchTool(query: string): Promise<string> {
-  const [yf, ddg] = await Promise.all([yahooSearch(query), duckSearch(query)]);
-  const parts = [yf, ddg].filter(Boolean);
+  const [gn, yf, ddg] = await Promise.all([googleNewsSearch(query), yahooSearch(query), duckSearch(query)]);
+  const parts = [gn, yf, ddg].filter(Boolean);
   if (!parts.length) return JSON.stringify({ error: "Web search returned nothing usable for this query." });
   return parts.join("\n\n");
 }
@@ -293,7 +346,12 @@ function classifyRequest(message: string, currentTicker: string, context: Record
 }
 
 function readableSourceName(content: string, fallback: string): string {
-  if (content.includes('"source":"Yahoo Finance"') || content.includes('"source": "Yahoo Finance"')) return "Yahoo Finance";
+  const names = [
+    content.includes('"source":"Google News"') ? "Google News" : "",
+    content.includes('"source":"Yahoo Finance"') ? "Yahoo Finance" : "",
+    content.includes("DuckDuckGo web results") ? "web results" : "",
+  ].filter(Boolean);
+  if (names.length && fallback === "Live web research") return names.join(" + ");
   if (content.includes("DuckDuckGo web results")) return fallback === "Live web research" ? "Yahoo Finance + web results" : fallback;
   return fallback;
 }
@@ -308,8 +366,13 @@ async function gatherEvidence(route: RequestRoute, message: string): Promise<Evi
     tasks.push(liveQuoteTool(route.symbol).then((content) => ({ kind: "quote", source: "Yahoo Finance market data", content })));
   }
   if (route.needsResearch) {
-    const query = route.symbol ? `${route.symbol} ${message}` : message;
-    tasks.push(webSearchTool(query).then((content) => ({ kind: "research", source: "Live web research", content })));
+    tasks.push(webSearchTool(buildSearchQuery(message, route.symbol)).then((content) => ({ kind: "research", source: "Live web research", content })));
+  }
+  // Text the user pasted (an article, a press release) is evidence in its own
+  // right — labelled as theirs so it is never presented as our own verification.
+  const pasted = message.replace(/https?:\/\/\S+/g, " ").trim();
+  if (pasted.length >= 280) {
+    tasks.push(Promise.resolve({ kind: "research" as EvidenceKind, source: "Article you shared (not independently confirmed)", content: JSON.stringify({ source: "Text pasted by the user", text: pasted }) }));
   }
   const results = await Promise.all(tasks);
   return results
@@ -332,33 +395,42 @@ function evidencePrompt(route: RequestRoute, evidence: EvidenceItem[]): string {
     `[${item.id}] source=${item.source}; asOf=${item.asOf}; kind=${item.kind}\n${item.content}`
   ).join("\n\n");
   return `\n\nEVIDENCE GATE (AUTHORITATIVE):
-Use only this envelope for current facts. Every sentence containing a current date, price, percentage, event, company action, expectation, or market claim must end with the supporting source ID such as [E1]. Every material number you write must appear explicitly in the cited evidence: do not calculate moving averages, returns, targets, support/resistance, ranges, or implied values. Do not convert qualitative evidence into a numerical prediction. If the envelope does not support a claim, withhold it. Never cite an ID that is not present.
+Use only this envelope for current facts. Every sentence containing a current date, price, percentage, event, company action, expectation, or market claim must end with the supporting source ID such as [E1]. Every material number you write must appear explicitly in the cited evidence: do not calculate moving averages, returns, targets, support/resistance, ranges, or implied values. Do not convert qualitative evidence into a numerical prediction. If the envelope does not support a claim, withhold it. Never cite an ID that is not present. When an item is the article the user shared, you may summarise what it reports, attribute it to that article, and say whether the live headlines in the envelope report the same event.
 
 ${envelope}`;
 }
 
-function validateEvidenceAnswer(reply: string, route: RequestRoute, evidence: EvidenceItem[]): boolean {
-  if (!route.needsEvidence) return true;
-  if (!evidence.length) return false;
+/**
+ * Keeps the sentences the evidence supports and drops the rest, instead of
+ * discarding a whole answer because one sentence lacked a citation.
+ */
+function filterEvidenceAnswer(reply: string, route: RequestRoute, evidence: EvidenceItem[]): { reply: string; accepted: boolean } {
+  if (!route.needsEvidence) return { reply, accepted: true };
+  if (!evidence.length) return { reply, accepted: false };
   const validIds = new Set(evidence.map((item) => item.id));
-  const cited = [...reply.matchAll(/\[(E\d+)\]/g)].map((match) => match[1]);
-  if (!cited.length || cited.some((id) => !validIds.has(id))) return false;
-
-  const factualSegments = reply
-    .split(/(?<=[.!?])\s+|\n+/)
-    .map((segment) => segment.trim())
-    .filter((segment) => segment.length > 0)
-    .filter((segment) => /\b(today|tomorrow|yesterday|current(?:ly)?|latest|recent|scheduled|report|closed|trading|price|stock|market|earnings|revenue|guidance|target|support|resistance|likely|expect(?:ed)?|will|upside|downside|high|low|range|momentum|trend)\b|[$%]|\d{4}-\d{2}-\d{2}/i.test(segment));
-  if (factualSegments.some((segment) => !/\[E\d+\]/.test(segment))) return false;
-
-  const evidenceNumbers = [...evidence.map((item) => item.content).join(" ").matchAll(/\d+(?:\.\d+)?/g)]
+  const evidenceNumbers = [...evidence.map((item) => `${item.asOf} ${item.content}`).join(" ").matchAll(/\d+(?:\.\d+)?/g)]
     .map((match) => Number(match[0]))
     .filter(Number.isFinite);
-  const replyNumbers = [...reply.replace(/\[E\d+\]/g, "").matchAll(/\d+(?:\.\d+)?/g)]
-    .map((match) => Number(match[0]))
+  const factual = /\b(today|tomorrow|yesterday|current(?:ly)?|latest|recent|scheduled|report|closed|trading|price|stock|market|earnings|revenue|guidance|target|support|resistance|likely|expect(?:ed)?|will|upside|downside|high|low|range|momentum|trend)\b|[$%]|\d{4}-\d{2}-\d{2}/i;
+  let citedKept = 0;
+  const keep = (segment: string): boolean => {
+    const ids = [...segment.matchAll(/\[(E\d+)\]/g)].map((match) => match[1]);
+    if (ids.some((id) => !validIds.has(id))) return false;
     // Ignore list ordinals and small prose counts; police market/date values.
-    .filter((value) => Number.isFinite(value) && value > 4);
-  return replyNumbers.every((value) => evidenceNumbers.some((sourceValue) => Math.abs(sourceValue - value) < 0.005));
+    const numbersOk = [...segment.replace(/\[E\d+\]/g, "").matchAll(/\d+(?:\.\d+)?/g)]
+      .map((match) => Number(match[0]))
+      .filter((value) => Number.isFinite(value) && value > 4)
+      .every((value) => evidenceNumbers.some((sourceValue) => Math.abs(sourceValue - value) < 0.005));
+    if (!numbersOk) return false;
+    if (ids.length) { citedKept++; return true; }
+    return !factual.test(segment);
+  };
+  const lines = reply.split("\n").map((line) => {
+    if (!line.trim()) return line;
+    return line.split(/(?<=[.!?\]])\s+(?=[A-Z*"“(])/).filter((segment) => keep(segment.trim())).join(" ");
+  });
+  const filtered = lines.filter((line, index) => line.trim() || (index > 0 && lines[index - 1].trim())).join("\n").trim();
+  return { reply: filtered, accepted: citedKept > 0 && filtered.length > 0 };
 }
 
 function trustPayload(route: RequestRoute, evidence: EvidenceItem[], accepted: boolean) {
@@ -659,7 +731,9 @@ serve(async (req) => {
       }
 
       if (!reply) reply = "I couldn't verify that from current evidence.";
-      const accepted = validateEvidenceAnswer(reply, route, evidence);
+      const checked = filterEvidenceAnswer(reply, route, evidence);
+      const accepted = checked.accepted;
+      if (accepted) reply = checked.reply;
       if (!accepted && route.needsEvidence) {
         reply = "I couldn't verify enough current evidence to answer that reliably, so I’m withholding the claim rather than guessing.";
       }
